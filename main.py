@@ -1,208 +1,219 @@
-"""Rank the next Roblox breakout from a single snapshot.
+"""Undervisited Radar: rank the next Roblox breakout.
 
-Usage: the program is run once per snapshot.  It reads every ``*.in``
-file from the directory named by ``MAKEFUN_INPUT_DIR`` (default
-``/input``) and writes one ``*.out`` file per input into the directory
-named by ``MAKEFUN_OUTPUT_DIR`` (default ``/output``).  Each output is
-``{"ranked": [...]}`` with at most ten game ids, all of them belonging
-to games with fewer than 25,000 visits.
+Reads every ``*.in`` snapshot in ``MAKEFUN_INPUT_DIR`` (default ``/input``)
+and writes ``<snapshot>.out`` files containing ``{"ranked": [...]}`` into
+``MAKEFUN_OUTPUT_DIR`` (default ``/output``).
 
-How the ranking is made:
+Method, in short:
 
-1.  First decide what kind of week the snapshot comes from.  For the
-    established games (25,000 visits or more, with a positive count on
-    every one of the recorded days) fit a straight line to the log of
-    their daily visits and take the median slope.  When that median is
-    below -0.017 the platform is sliding and nothing breaks out, so
-    the answer is the empty list.
+* Decide whether the week is a "nothing breaks out" week by looking at the
+  recent trend of already-established games.  If their median log-slope is
+  strongly negative, emit an empty shortlist.
+* For each small game, cut its daily series at the first one-day spike
+  (a day more than four times both the previous day and the median of the
+  preceding positive days), because a spike is not organic growth.
+* Fit a log-linear trend to the cleaned series, shrink it by a confidence
+  factor based on how many positive days support it, adjust it with the
+  favourite rate and the average session length, and project thirty days
+  of visits as a geometric series.
+* Score each candidate by the projected visits relative to the distance
+  to the 100,000-visit breakout line, plus an engagement bonus, with a
+  penalty for games whose series contained a spike.
 
-2.  Then clean each candidate's daily series.  A day that is more than
-    four times the previous day, and also more than four times the
-    median of the positive days in the eight days before it (with at
-    least three positive days already seen), is a one-day spike: the
-    series is cut off just before it, and the game is marked as
-    spiked.
-
-3.  Project the cleaned series forward.  A log-linear fit gives a
-    slope; how much of that slope is trusted depends on how many
-    positive days back it.  The favorites share and the average
-    session length nudge the resulting daily rate, which is clamped to
-    [-0.04, 0.22].  Compounding that rate for thirty days from a
-    recent level (a blend of the last day, the last three days and
-    the last seven days) estimates the visits still to come.
-
-4.  Score each game by how far that projection overshoots the visits
-    it still needs to reach 100,000, plus a small staying-power bonus
-    and a penalty when its series was cut at a spike.  Keep the games
-    scoring above 1.1, best first (ties by ascending id), at most ten;
-    if that leaves fewer than three, fall back to the best three
-    candidates (or all of them, when there are fewer).
-
-Standard library only; no randomness, no clock, no network, so two
-runs on the same input produce byte-identical outputs.
+Only the Python standard library is used, and the program is fully
+deterministic: no randomness, no clock, no network.
 """
 
 import json
 import math
 import os
-import statistics
 import sys
+from pathlib import Path
 
-IN_DIR = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-OUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-
-ELIGIBLE_MAX = 25000
-TARGET_VISITS = 100000
-DAYS_AHEAD = 30
-
-DEAD_WEEK = -0.017
-MIN_SCORE = 1.1
-TOP_N = 10
-FALLBACK_N = 3
-
-LOW_RATE = -0.04
-HIGH_RATE = 0.22
+BREAKOUT_VISITS = 100_000
+CANDIDATE_VISIT_CAP = 25_000
+MAX_PICKS = 10
+MIN_PICKS = 3
+SCORE_THRESHOLD = 1.1
+QUIET_WEEK_SLOPE = -0.017
+PROJECTION_DAYS = 30
 
 
-def fit_log_line(series):
-    """Slope of log(daily) against day number, over positive days only.
+def median(values):
+    """Median of a non-empty sequence of numbers."""
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
 
-    Returns ``(slope, positive_day_count)``.  A series with fewer than
-    two positive days has no usable trend, so its slope is zero.
+
+def log_slope(series):
+    """Least-squares slope of log(value) against day index.
+
+    Only strictly positive days take part in the regression; their day
+    index (position in the series) is used as the x coordinate so gaps
+    left by zero days still count as elapsed time.
+
+    Returns ``(slope, positive_day_count)``.  The slope is 0.0 when fewer
+    than two positive days are available.
     """
-    xs = []
-    ys = []
-    for day, count in enumerate(series):
-        if count > 0:
-            xs.append(day)
-            ys.append(math.log(count))
-    n = len(xs)
+    points = [(i, math.log(v)) for i, v in enumerate(series) if v > 0]
+    n = len(points)
     if n < 2:
         return 0.0, n
-    x_bar = sum(xs) / n
-    y_bar = sum(ys) / n
-    denom = sum((x - x_bar) ** 2 for x in xs)
-    if denom == 0:
+    mean_x = sum(p[0] for p in points) / n
+    mean_y = sum(p[1] for p in points) / n
+    sxx = sum((p[0] - mean_x) ** 2 for p in points)
+    if sxx == 0.0:
         return 0.0, n
-    numer = sum((x - x_bar) * (y - y_bar) for x, y in zip(xs, ys))
-    return numer / denom, n
+    sxy = sum((p[0] - mean_x) * (p[1] - mean_y) for p in points)
+    return sxy / sxx, n
 
 
-def trim_spike(series):
-    """Cut a daily series at its first spike day, if it has one.
+def is_quiet_week(games):
+    """True when established games are collectively sliding downhill.
 
-    Returns ``(kept_series, had_spike)``.  A spike day needs three
-    positive days before it, must beat four times the day before it,
-    and must beat four times the median of the positive counts in the
-    eight days leading up to it.
+    Established games are those at or above the candidate cap whose daily
+    series never touches zero.  If their median log-slope falls below the
+    quiet-week threshold, no breakout is expected this week.
     """
-    positives_seen = 0
-    for t in range(len(series)):
-        today = series[t]
-        if positives_seen >= 3 and t > 0:
-            window = [v for v in series[max(0, t - 8):t] if v > 0]
-            if window:
-                middle = statistics.median(window)
-                if today > 4 * series[t - 1] and today > 4 * middle:
-                    return series[:t], True
-        if today > 0:
-            positives_seen += 1
+    slopes = []
+    for game in games:
+        daily = game.get("daily_visits") or []
+        if game.get("visits", 0) < CANDIDATE_VISIT_CAP:
+            continue
+        if not daily or min(daily) <= 0:
+            continue
+        slope, _ = log_slope(daily)
+        slopes.append(slope)
+    week_slope = median(slopes) if slopes else 0.0
+    return week_slope < QUIET_WEEK_SLOPE
+
+
+def truncate_at_spike(series):
+    """Cut a daily series at its first spike day.
+
+    A day ``t`` is a spike when at least three positive days precede it,
+    its value is more than four times the previous day's value, and it is
+    also more than four times the median of the positive values in the
+    (up to) eight days before it.  The spike day itself is dropped.
+
+    Returns ``(cleaned_series, spike_found)``.
+    """
+    for t in range(1, len(series)):
+        prior_positive = [v for v in series[:t] if v > 0]
+        if len(prior_positive) < 3:
+            continue
+        window = [v for v in series[max(0, t - 8):t] if v > 0]
+        if not window:
+            continue
+        if series[t] > 4 * series[t - 1] and series[t] > 4 * median(window):
+            return series[:t], True
     return list(series), False
 
 
-def established_median_slope(games):
-    """Median log-slope of the established games, or 0.0 if there are none."""
-    slopes = []
-    for game in games:
-        if game.get("visits", 0) < ELIGIBLE_MAX:
-            continue
-        daily = game.get("daily_visits") or []
-        if daily and min(daily) > 0:
-            slope, _n = fit_log_line(daily)
-            slopes.append(slope)
-    return statistics.median(slopes) if slopes else 0.0
+def engagement_ratio(game):
+    """Favourites per visit, 0.0 when the game has no visits recorded."""
+    visits = game.get("visits", 0)
+    if not visits:
+        return 0.0
+    return game.get("favorites", 0) / visits
+
+
+def project_future(game, cleaned):
+    """Project the next thirty days of visits from the cleaned series."""
+    slope, n_positive = log_slope(cleaned)
+    confidence = n_positive / (n_positive + 3) if n_positive else 0.0
+
+    if cleaned:
+        last_day = cleaned[-1]
+        recent3 = cleaned[-3:]
+        recent7 = cleaned[-7:]
+        base = (
+            0.4 * last_day
+            + 0.4 * (sum(recent3) / len(recent3))
+            + 0.2 * (sum(recent7) / len(recent7))
+        )
+    else:
+        base = 0.0
+
+    ratio = engagement_ratio(game)
+    session = game.get("avg_session_min", 0.0)
+    rate = (
+        slope * 1.1 * confidence
+        + (ratio - 0.05) * 0.5
+        + (session - 14) * 0.002
+    )
+    rate = max(-0.04, min(0.22, rate))
+
+    if abs(rate) < 1e-12:
+        return base * PROJECTION_DAYS
+    growth = 1.0 + rate
+    return base * ((growth ** PROJECTION_DAYS - 1.0) / rate)
 
 
 def score_game(game):
-    """Forecast score for one game, or None if it cannot be scored."""
-    daily = game.get("daily_visits") or []
-    if not daily:
-        return None
-    kept, had_spike = trim_spike(daily)
-    if not kept:
-        return None
+    """Score one candidate game; higher means more likely to break out."""
+    daily = list(game.get("daily_visits") or [])
+    cleaned, spiked = truncate_at_spike(daily)
+    future = project_future(game, cleaned)
 
     visits = game.get("visits", 0)
-    fav_share = game.get("favorites", 0) / visits if visits else 0.0
-    session_min = game.get("avg_session_min", 0.0)
+    ratio = engagement_ratio(game)
+    session = game.get("avg_session_min", 0.0)
 
-    last3 = kept[-3:]
-    last7 = kept[-7:]
-    recent = (0.4 * kept[-1]
-              + 0.4 * (sum(last3) / len(last3))
-              + 0.2 * (sum(last7) / len(last7)))
-
-    slope, n_pos = fit_log_line(kept)
-    confidence = n_pos / (n_pos + 3)
-    rate = (slope * 1.1 * confidence
-            + (fav_share - 0.05) * 0.5
-            + (session_min - 14.0) * 0.002)
-    rate = min(HIGH_RATE, max(LOW_RATE, rate))
-
-    if abs(rate) < 1e-9:
-        future = recent * DAYS_AHEAD
-    else:
-        future = recent * ((1.0 + rate) ** DAYS_AHEAD - 1.0) / rate
-
-    still_needed = TARGET_VISITS - visits
-    if still_needed <= 0:
-        return None
-    score = math.log1p(future) - math.log(still_needed)
-    score += 0.3 * ((fav_share - 0.05) * 10.0
-                    + (session_min - 14.0) / 15.0)
-    if had_spike:
+    score = (
+        math.log1p(future)
+        - math.log(BREAKOUT_VISITS - visits)
+        + 0.3 * ((ratio - 0.05) * 10 + (session - 14) / 15)
+    )
+    if spiked:
         score -= 1.0
     return score
 
 
-def rank_games(games):
-    """Ranked shortlist of eligible game ids for one snapshot."""
-    if established_median_slope(games) < DEAD_WEEK:
+def rank_snapshot(snapshot):
+    """Return the ranked shortlist of game ids for one snapshot."""
+    games = snapshot.get("games") or []
+    if is_quiet_week(games):
         return []
+
     scored = []
     for game in games:
-        if game.get("visits", 0) >= ELIGIBLE_MAX:
+        if game.get("visits", 0) >= CANDIDATE_VISIT_CAP:
             continue
-        value = score_game(game)
-        if value is not None:
-            scored.append((value, str(game.get("id"))))
-    scored.sort(key=lambda pair: (-pair[0], pair[1]))
-    picks = [gid for value, gid in scored if value > MIN_SCORE][:TOP_N]
-    if len(picks) < FALLBACK_N:
-        picks = [gid for _value, gid in scored[:FALLBACK_N]]
-    return picks
+        game_id = str(game.get("id"))
+        scored.append((game_id, score_game(game)))
+
+    # Highest score first; ties broken by ascending id for determinism.
+    scored.sort(key=lambda item: (-item[1], item[0]))
+
+    picked = [game_id for game_id, score in scored if score > SCORE_THRESHOLD]
+    picked = picked[:MAX_PICKS]
+    if len(picked) < MIN_PICKS:
+        picked = [game_id for game_id, _ in scored[:MIN_PICKS]]
+    return picked
 
 
-def run():
-    os.makedirs(OUT_DIR, exist_ok=True)
-    try:
-        filenames = sorted(os.listdir(IN_DIR))
-    except OSError:
-        filenames = []
-    for name in filenames:
-        if not name.endswith(".in"):
-            continue
-        in_path = os.path.join(IN_DIR, name)
-        if not os.path.isfile(in_path):
-            continue
-        with open(in_path, "r", encoding="utf-8") as fh:
-            snapshot = json.load(fh)
-        ranked = rank_games(snapshot.get("games") or [])
-        out_path = os.path.join(OUT_DIR, name[:-3] + ".out")
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ranked": ranked}) + "\n")
+def main():
+    input_dir = Path(os.environ.get("MAKEFUN_INPUT_DIR", "/input"))
+    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if not input_dir.is_dir():
+        return 0
+
+    for in_path in sorted(input_dir.glob("*.in")):
+        snapshot = json.loads(in_path.read_text(encoding="utf-8"))
+        ranked = rank_snapshot(snapshot)
+        out_path = output_dir / (in_path.stem + ".out")
+        out_path.write_text(
+            json.dumps({"ranked": ranked}) + "\n", encoding="utf-8"
+        )
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(run())
+    sys.exit(main())

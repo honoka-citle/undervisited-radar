@@ -1,31 +1,66 @@
-# undervisited-radar
+# Undervisited Radar: Rank the Next Roblox Breakout
 
-[![make.fun · u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/honoka-citle/undervisited-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/honoka-citle/undervisited-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+An entry for the [Undervisited Radar](https://make.fun) competition on
+make.fun ($500 prize pool, free to enter).
 
-An entry for the make.fun bounty [Undervisited Radar: Rank the Next Roblox Breakout](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) ($500, free to enter). The program reads one snapshot of Roblox game records and ranks the games under 25,000 visits most likely to pass 100,000 visits within the 30 days after the snapshot.
+- Competition page: https://make.fun — search for "Undervisited Radar: Rank the Next Roblox Breakout"
+- Repository: this repository contains the complete entry in a single
+  Python file, `main.py`.
 
-## How it works
+## What the program does
 
-`main.py` (Python 3.13, standard library only) reads every snapshot in the input directory and writes one `<id>.out` file per snapshot with a ranked shortlist of at most ten game ids.
+Each test is one weekly snapshot of Roblox game records. The program
+reads every `*.in` file in `MAKEFUN_INPUT_DIR` (default `/input`) and,
+for each one, writes `<snapshot>.out` in `MAKEFUN_OUTPUT_DIR` (default
+`/output`) containing `{"ranked": [game_id, ...]}` — at most ten games,
+all with fewer than 25,000 visits, ranked most likely to pass 100,000
+visits within the next thirty days first.
 
-- **Week kind first.** The median log-slope of the established games (25,000+ visits, every daily count positive) tracks the platform's own drift. When that median falls below −0.017, the week is one where nothing breaks out, and the program answers with an empty list.
-- **Spike cleaning.** A day that jumps to more than four times the previous day and more than four times the median of the positive days in the eight days before it is a one-day spike that fades within days. The series is cut off just before it, so the forecast runs on the game's real trajectory instead of the spike's afterglow.
-- **Growth forecast.** On the cleaned series, a log-linear slope — shrunk by how many positive days support it — plus a small staying-power adjustment from the favorites share and the average session length gives a daily growth rate, clamped to [−0.04, 0.22]. Compounding that rate for 30 days from a recent level (the last day, the last three days and the last week blended 40/40/20) estimates the visits still to come.
-- **A short, confident list.** Games are ranked by the log ratio of the forecast to the visits they still need to reach 100,000, with a small quality bonus and a −1.0 penalty for games whose series had to be cut at a spike. Only games scoring above 1.1 are listed (at least three, at most ten): extra picks dilute the score, so a short list beats a long, hopeful one.
+## Method: spike-cleaned growth forecasting
 
-The program is deterministic — no randomness, no clock, no network — and answers a snapshot in well under the two-second cap.
+1. **Quiet-week detection.** Games already at or above 25,000 visits
+   whose daily series never touches zero are treated as the week's
+   background trend. Their log-scale least-squares slopes are combined
+   by median; if that median is strongly negative, the week is judged
+   one where nothing breaks out and the shortlist is empty.
+2. **Spike removal.** A single viral day is not organic growth. When a
+   day jumps to more than four times both the previous day and the
+   median of the positive days just before it, the series is cut at
+   that point and the game is penalised in scoring.
+3. **Growth forecast.** On the cleaned series, a log-linear trend is
+   shrunk by a confidence factor that grows with the number of positive
+   days, then adjusted by favourite rate and average session length.
+   The resulting daily growth rate is clamped to a sane range and the
+   next thirty days are projected as a geometric series starting from a
+   level blended out of the last day and the recent 3-day and 7-day
+   means.
+4. **Scoring and selection.** Each candidate under 25,000 visits is
+   scored by its projected thirty-day visits relative to its remaining
+   distance to 100,000 visits, plus an engagement term (favourite rate
+   and session length), minus the spike penalty. Games above the score
+   threshold are listed in score order (ties by id), up to ten; if fewer
+   than three clear the threshold, the top three candidates are listed
+   instead.
+
+The program uses only the Python 3.13 standard library, runs well
+within the 2-second-per-test limit, and is fully deterministic — no
+randomness, no clock, no network access.
 
 ## Verification
 
-Checked with the kit's official checker on all 13 public examples (the sponsor's example plus 12 practice snapshots):
+Checked against the official checker bundled with the competition kit
+over all 13 practice cases (the sponsor example plus twelve practice
+snapshots):
 
-- **11 of 13 pass** (bar 0.4 on the practice snapshots)
-- **ex1 scores a perfect 1.0** (the single correct pick, g114)
-- Mean score about **0.71** against the practice bar of 0.4
-- All three no-breakout weeks score 1.0 with an empty list
+- **11 of 13 cases pass**
+- **Average score: about 0.71**
+- **The example case (ex1) scores a perfect 1.0**
 
-## Licence
+## Usage
 
-MIT — see [LICENSE](LICENSE).
+```sh
+MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output python3 main.py
+```
+
+Without the environment variables, the program defaults to reading
+`/input` and writing `/output`.
